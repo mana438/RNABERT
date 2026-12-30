@@ -543,7 +543,8 @@ class BertForMaskedLM(nn.Module):
         self.cls = BertPreTrainingHeads(config)
 
 
-    def forward(self, input_ids, token_type_ids=None, attention_mask=None, attention_show_flg=False):
+    def forward(self, input_ids, token_type_ids=None, attention_mask=None,
+                attention_show_flg=False, selected=None, encoder_only=False):
         if attention_show_flg == False:
             encoded_layers, pooled_output = self.bert(
                 input_ids, token_type_ids, attention_mask, output_all_encoded_layers=False, attention_show_flg=False)
@@ -551,6 +552,11 @@ class BertForMaskedLM(nn.Module):
         else:
             encoded_layers, pooled_output, attention_probs = self.bert(
                 input_ids, token_type_ids, attention_mask, output_all_encoded_layers=False, attention_show_flg=True)
+
+        if encoder_only:
+            return encoded_layers
+        if selected is not None:
+            return self.cls.predictions(encoded_layers[selected])
 
         prediction_scores, prediction_scores_ss, seq_relationship_score = self.cls(encoded_layers, pooled_output)
         return prediction_scores, prediction_scores_ss, encoded_layers

@@ -31,13 +31,9 @@ class DATA:
         gapped_seqs = np.tile(onehot_seq(gapped_seqs, self.max_length*5), (self.mag, 1))
         family = np.tile(np.array(families), self.mag)
         seqs_len = np.tile(np.array([len(i) for i in seqs]), self.mag)   
-        k = 1   
-        kmer_seqs = kmer(seqs, k)
-        masked_seq, low_seq = mask(kmer_seqs, rate = self.maskrate, mag = self.mag)
-        kmer_dict = make_dict(k)
-        swap_kmer_dict = {v: k for k, v in kmer_dict.items()}
-        masked_seq = np.array(convert(masked_seq, kmer_dict, self.max_length))
-        low_seq = np.array(convert(low_seq, kmer_dict, self.max_length))
+        masked_seq, low_seq = mlm_arrays(
+            seqs, self.max_length, self.mag, self.maskrate
+        )
 
         transform = transforms.Compose([transforms.ToTensor()])
         low_seq_1, masked_seq_1, family_1, seqs_len_1 = self.sfp_data(low_seq, masked_seq, family, seqs_len, 0.5)
@@ -301,6 +297,18 @@ def kmer(seqs, k=1):
         kmer_seqs.append(kmer_seq)
     return kmer_seqs
             
+def mlm_arrays(seqs, width, mag, rate=0.15):
+    x = np.tile(base_to_num(seqs, width), (mag, 1))
+    y = np.zeros_like(x)
+    for i, n in enumerate(np.tile(list(map(len, seqs)), mag)):
+        p = np.random.choice(n, int(n * rate), replace=False)
+        y[i, p] = x[i, p]
+        u = np.random.rand(len(p))
+        x[i, p[u < 0.8]] = 1
+        j = p[(u >= 0.8) & (u < 0.9)]
+        x[i, j] = 2 + (y[i, j] - 2 + np.random.randint(1, 4, len(j))) % 4
+    return x, y
+
 def mask(seqs, rate = 0.2, mag = 1):
     # 与えられた文字列リストに対してmask。rateはmaskの割合,magは生成回数/1配列
     seq = []

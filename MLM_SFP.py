@@ -33,7 +33,7 @@ parser.add_argument('--epoch', '-e', type=int, default=200,
                     help='Number of sweeps over the dataset to train')
 parser.add_argument('--batch', '-b', type=int, default=20,
                     help='Number of batch size')
-parser.add_argument('--maskrate', '-m', type=float, default=0.0,
+parser.add_argument('--maskrate', '-m', type=float, default=None,
                     help='mask rate')
 parser.add_argument('--pretraining', '-pre', type=str, help='use pretrained weight')
 parser.add_argument('--outputweight', type=str, help='output path for weights')
@@ -48,6 +48,8 @@ parser.add_argument('--embedding_output', type=str, nargs='*', help='output file
 parser.add_argument('--show_aln', action='store_true')
 
 args = parser.parse_args()
+if args.maskrate is None:
+    args.maskrate = 0.15 if args.data_mlm else 0.0
 batch_size = args.batch
 current_time = datetime.datetime.now()
 
@@ -85,57 +87,33 @@ class TRAIN:
             data_num = 0
             for batch in dl_MLM_SFP:
                 optimizer.zero_grad()
-                if task_type == "MLM" or task_type == "SFP":
-                    low_seq_0, masked_seq_0, family_0, seq_len_0, low_seq_1, masked_seq_1, family_1, seq_len_1 = batch
-                elif task_type == "MUL":
-                    low_seq_0, masked_seq_0, family_0, seq_len_0, low_seq_1, masked_seq_1, family_1, seq_len_1, common_index_0, common_index_1 = batch
+                y0, x0, f0, n0, y1, x1, f1, n1 = batch[:8]
+                x = torch.cat((x0, x1)).to(self.device)
 
-                masked_seq_0 = masked_seq_0.to(self.device)
-                low_seq_0 = low_seq_0.to(self.device)
-                masked_seq_1 = masked_seq_1.to(self.device)
-                low_seq_1 = low_seq_1.to(self.device)
+                if task_type == "MLM":
+                    y = torch.cat((y0, y1))
+                    if not y.any():
+                        continue
+                    y = y.to(self.device)
+                    selected = y.ne(0)
+                    logits = model(x, selected=selected)
+                    loss, acc = self.module.train_MLM(y[selected], logits)
+                    epoch_mlm_loss += loss.detach() * x0.size(0)
+                    epoch_mlm_correct += acc
+                else:
+                    h0, h1 = model(x, encoder_only=True).chunk(2)
+                    if task_type == "MUL":
+                        loss = self.module.train_MUL(h0, h1, batch[8], batch[9], n0, n1)
+                        epoch_mul_loss += loss.detach()
+                    elif task_type == "SFP":
+                        loss, acc = self.module.train_SFP(
+                            y0.to(self.device), n0, y1.to(self.device), n1, f0, f1,
+                            self.module.em(h0, n0), self.module.em(h1, n1))
+                        epoch_sfp_loss += loss.detach() * batch_size
+                        epoch_sfp_correct += acc
 
-                masked_seq = torch.cat((masked_seq_0, masked_seq_1), axis=0) 
-                prediction_scores, prediction_scores_ss, encoded_layers =  model(masked_seq)
-                prediction_scores0, prediction_scores1 = torch.split(prediction_scores, int(prediction_scores.shape[0]/2))
-                prediction_scores_ss0, prediction_scores_ss1 = torch.split(prediction_scores_ss, int(prediction_scores_ss.shape[0]/2))
-                encoded_layers0, encoded_layers1 = torch.split(encoded_layers, int(encoded_layers.shape[0]/2))
-
-                loss = 0
-                # MLM LOSS
-                mlm_loss_0, mlm_correct_0 = self.module.train_MLM(low_seq_0, masked_seq_0, prediction_scores0)
-                mlm_loss_1, mlm_correct_1 = self.module.train_MLM(low_seq_1, masked_seq_1, prediction_scores1)
-                mlm_loss = (mlm_loss_0 + mlm_loss_1)/2
-                mlm_loss = torch.tensor(0.0) if  torch.isnan(mlm_loss) else mlm_loss 
-                mlm_correct = (mlm_correct_0 + mlm_correct_1)/2
-                epoch_mlm_loss += mlm_loss.item() * batch_size
-                epoch_mlm_correct += mlm_correct
-                if task_type == "MLM":    
-                    loss += mlm_loss
-
-                # SFP LOSS
-                if task_type == "SFP":    
-                    z0_list, z1_list =  self.module.em(encoded_layers0, seq_len_0), self.module.em(encoded_layers1, seq_len_1)
-                    sfp_loss, sfp_correct = self.module.train_SFP(low_seq_0, seq_len_0, low_seq_1, seq_len_1, family_0, family_1, z0_list, z1_list)
-                    sfp_loss = torch.tensor(0.0) if  torch.isnan(sfp_loss) else sfp_loss 
-                    epoch_sfp_loss += sfp_loss.item()* batch_size
-                    epoch_sfp_correct += sfp_correct
-                    loss += sfp_loss
-
-                # MULTIPLE LOSS
-                if task_type == "MUL":
-                    common_index_0 = common_index_0.to(self.device)
-                    common_index_1 = common_index_1.to(self.device)
-                    z0_list, z1_list =  self.module.em(encoded_layers0, seq_len_0), self.module.em(encoded_layers1, seq_len_1)
-                    mul_loss = self.module.train_MUL(z0_list, z1_list, common_index_0, common_index_1, seq_len_0, seq_len_1)
-                    mul_loss = torch.tensor(0.0) if  torch.isnan(mul_loss) else mul_loss 
-                    epoch_mul_loss += mul_loss.item()
-                    loss +=  mul_loss
-
-                optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
-                torch.cuda.empty_cache()
 
             t_epoch_finish = time.time()
             epoch_mlm_loss = epoch_mlm_loss / len(dl_MLM_SFP.dataset)

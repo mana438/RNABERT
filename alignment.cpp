@@ -1,4 +1,5 @@
 #include <Python.h>
+#include <cstring>
 const int max_length = 440;
 #include <iostream>
 #include <fstream>
@@ -408,7 +409,30 @@ static PyObject* py_list(PyObject* self, PyObject* args)
 }
 
 // Function Definition struct
+static PyObject* train_aln(PyObject*, PyObject* args) {
+    PyObject* data;
+    int n, m;
+    double go, ge;
+    if (!PyArg_ParseTuple(args, "Siidd", &data, &n, &m, &go, &ge))
+        return nullptr;
+    if (n < 1 || m < 1 || n > max_length || m > max_length ||
+        PyBytes_GET_SIZE(data) != (Py_ssize_t)(n*m*sizeof(double))) {
+        PyErr_SetString(PyExc_ValueError, "invalid SAL scores");
+        return nullptr;
+    }
+    string a, b;
+    const char* raw = PyBytes_AS_STRING(data);
+    Py_BEGIN_ALLOW_THREADS
+    double* w = new double[n*m];
+    std::memcpy(w, raw, n*m*sizeof(double));
+    NW(w, new double[n*m](), new double[n*m](),
+       string(n,'N'), string(m,'N'), a, b, n, m, go, ge, 0, 0);
+    Py_END_ALLOW_THREADS
+    return Py_BuildValue("yy", a.c_str(), b.c_str());
+}
+
 static PyMethodDef MultiplyList[] = {
+    { "train_aln", train_aln, METH_VARARGS, "SAL training" },
     { "global_aln", py_list, METH_VARARGS, "global alignment "},
     { NULL }
 };

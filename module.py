@@ -11,20 +11,10 @@ class Train_Module:
 		self.device = "cuda" if torch.cuda.is_available() else "cpu"
 		self.config = config
 
-	def train_MLM(self, low_seq_0, masked_seq_0, prediction_scores):
-		criterion = nn.CrossEntropyLoss()
-		mask = masked_seq_0 - low_seq_0 != 0
-		length_mask = masked_seq_0 != 0
-		same_base_mask = torch.bernoulli(torch.ones(mask.shape)*0.05).byte().to(self.device)  
-		mask = mask + same_base_mask
-		index = torch.nonzero(mask).split(1, dim=1)
-		prediction_scores = torch.squeeze(prediction_scores[index])
-		new_low_seq_0 = torch.squeeze(low_seq_0[index])
-		loss = criterion(prediction_scores, new_low_seq_0)     
-		_, preds = torch.max(prediction_scores, 1)
-
-		correct = torch.sum(preds == new_low_seq_0.data).double()/len(new_low_seq_0)
-		return loss, correct
+	def train_MLM(self, targets, logits):
+		loss = F.cross_entropy(logits, targets)
+		acc = (logits.argmax(1) == targets).double().mean()
+		return loss, acc
 
 	def train_SSL(self, SS, prediction_scores):
 		criterion = nn.CrossEntropyLoss()
@@ -54,12 +44,53 @@ class Train_Module:
 		correct = torch.sum(match)
 		return loss, correct
 
-	def train_MUL(self, z0_list, z1_list, common_index_0, common_index_1, seq_len_0, seq_len_1):   
-		bert_scores, _ = self.match(z0_list, z1_list)
-		loss = 0.0
-		for i, bert_score in enumerate(bert_scores):
-			loss += self.structural_learning(bert_score, common_index_0[i], seq_len_0[i], common_index_1[i], seq_len_1[i])
-		return loss
+	def train_MUL(self, h0, h1, ref0, ref1, n0, n1):
+		from concurrent.futures import ThreadPoolExecutor
+		c = self.config
+		n, m = int(n0.max()), int(n1.max())
+		a = F.normalize(h0[:, :n], dim=-1, eps=1e-6)
+		b = F.normalize(h1[:, :m], dim=-1, eps=1e-6)
+		w = torch.bmm(a, b.transpose(1, 2))
+		scores = w.detach().cpu().numpy()
+		lengths = np.stack((n0.numpy(), n1.numpy()), axis=1)
+		ref = np.full((len(w), n), -1, dtype=np.int64)
+		k, i = np.nonzero(ref0.numpy())
+		t, j = np.nonzero(ref1.numpy())
+		if not np.array_equal(k, t):
+			raise ValueError("Unpaired reference")
+		ref[k, i] = j
+		pred = np.full_like(ref, -1)
+		go, ge = c.gap_opening, c.gap_extension
+		fp, fn = c.margin_FP, c.margin_FN
+
+		def solve(k):
+			u, v = lengths[k]
+			s = scores[k, :u, :v].T.astype(np.float64, order="C")
+			r = np.flatnonzero(ref[k] >= 0)
+			s += fp
+			s[ref[k, r], r] -= fp + fn
+			x, y = Aln_C.train_aln(s.tobytes(), u, v, go, ge)
+			xa = np.frombuffer(x, "S1") != b"-"
+			ya = np.frombuffer(y, "S1") != b"-"
+			pred[k, :u] = np.where(ya, ya.cumsum() - 1, -1)[xa]
+
+		if not hasattr(self, "_sal_pool"):
+			self._sal_pool = ThreadPoolExecutor(max_workers=torch.get_num_threads())
+		list(self._sal_pool.map(solve, range(len(w))))
+
+		def score(p):
+			k, i = np.nonzero(p >= 0)
+			j = p[k, i]
+			ix = torch.as_tensor(np.stack((k, i, j)), device=w.device)
+			used = np.zeros((len(w), 2, max(n, m)), dtype=bool)
+			used[k, 0, i] = used[k, 1, j] = True
+			g = (~used) & (np.arange(max(n, m)) < lengths[:, :, None])
+			opens = g[:, :, 0].sum() + (g[:, :, 1:] & ~g[:, :, :-1]).sum()
+			return w[tuple(ix)].sum() - float(go * opens + ge * g.sum())
+
+		tp = ((pred == ref) & (ref >= 0)).sum()
+		margin = fp * ((pred >= 0).sum() - tp) + fn * ((ref >= 0).sum() - tp)
+		return score(pred) - score(ref) + float(margin)
 	
 	def test_align(self, low_seq_0, low_seq_1, z0_list, z1_list, common_index_0, common_index_1, seq_len_0, seq_len_1, show_aln):
 		bert_scores, _ = self.match(z0_list, z1_list)
@@ -99,9 +130,8 @@ class Train_Module:
 		index = torch.cat([index_0, index_1], axis=1).T
 		index = tuple(index)
 		margin_mat_FP = torch.ones(bert_score.shape).to(self.device) * self.config.margin_FP
-		margin_mat_FP[index] = 0.0
+		margin_mat_FP[index] = -self.config.margin_FN
 		margin_mat_FN = torch.zeros(bert_score.shape).to(self.device)
-		margin_mat_FN[index] = self.config.margin_FN
 		return margin_mat_FP, margin_mat_FN
 
 	def margin_score(self, common_index_A_B, common_index_0, common_index_1):
